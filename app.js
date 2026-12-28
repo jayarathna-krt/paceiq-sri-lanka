@@ -1654,15 +1654,17 @@ document.addEventListener('DOMContentLoaded', () => {
       visibility: lm.visibility,
     }));
 
-    // 1. Subtle full-body skeleton using MediaPipe drawing utils (with manual fallback)
+    // 1. Subtle body-only skeleton (indices 11–32; omit 0–10 face mesh clutter so bowler's face stays clear)
     if (typeof window.drawConnectors === 'function' && window.POSE_CONNECTIONS) {
-      window.drawConnectors(ctx, projectedLandmarks, window.POSE_CONNECTIONS, {
+      const bodyConnections = window.POSE_CONNECTIONS.filter(([a, b]) => a >= 11 && b >= 11);
+      window.drawConnectors(ctx, projectedLandmarks, bodyConnections, {
         color: CONFIG.COLORS.skeletonLine,
         lineWidth: 2,
       });
     }
     if (typeof window.drawLandmarks === 'function') {
-      window.drawLandmarks(ctx, projectedLandmarks, {
+      const bodyLandmarks = projectedLandmarks.slice(11);
+      window.drawLandmarks(ctx, bodyLandmarks, {
         color: CONFIG.COLORS.skeletonDot,
         fillColor: CONFIG.COLORS.skeletonDot,
         lineWidth: 1,
@@ -1722,15 +1724,11 @@ document.addEventListener('DOMContentLoaded', () => {
     ctx.stroke();
     ctx.restore();
 
-    if (isValid) {
-      if (metric === 'knee') drawKneeAngleArcAndPill(first, vertex, last, metricAngle, canvasW, canvasH);
-      else drawMetricAngleArcAndPill(vertex, first, last, metricAngle, canvasW, canvasH);
-    }
-
+    // Draw active joint dots BEFORE angle pill so dots never obscure numbers
     ctx.save();
     [vertex, first].forEach((pt) => {
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, 5.5, 0, Math.PI * 2);
+      ctx.arc(pt.x, pt.y, 5, 0, Math.PI * 2);
       ctx.fillStyle = isValid ? CONFIG.COLORS.activeLegJoint : CONFIG.COLORS.lowVisJoint;
       ctx.fill();
       ctx.lineWidth = 2;
@@ -1738,15 +1736,22 @@ document.addEventListener('DOMContentLoaded', () => {
       ctx.stroke();
     });
     ctx.restore();
+
+    if (isValid) {
+      if (metric === 'knee') drawKneeAngleArcAndPill(first, vertex, last, metricAngle, canvasW, canvasH);
+      else drawMetricAngleArcAndPill(vertex, first, last, metricAngle, canvasW, canvasH, metric);
+    }
   }
 
-  function drawMetricAngleArcAndPill(vertex, first, last, angleDeg, canvasW, canvasH) {
+  function drawMetricAngleArcAndPill(vertex, first, last, angleDeg, canvasW, canvasH, metric) {
     const a1 = Math.atan2(first.y - vertex.y, first.x - vertex.x);
     const a2 = Math.atan2(last.y - vertex.y, last.x - vertex.x);
     let diff = a2 - a1;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
-    const radius = clamp(Math.min(canvasW, canvasH) * 0.055, 22, 38);
+    const isCompact = canvasW < 480;
+    const radius = clamp(Math.min(canvasW, canvasH) * 0.055, isCompact ? 18 : 22, isCompact ? 28 : 38);
+
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(vertex.x, vertex.y);
@@ -1759,27 +1764,60 @@ document.addEventListener('DOMContentLoaded', () => {
     ctx.strokeStyle = CONFIG.COLORS.arcStroke;
     ctx.lineWidth = 2.5;
     ctx.stroke();
-    const mid = a1 + diff / 2;
+
     const label = `${angleDeg.toFixed(1)}°`;
-    ctx.font = '600 13px "JetBrains Mono", ui-monospace, monospace';
-    const width = Math.ceil(ctx.measureText(label).width + 18);
-    const centerX = clamp(vertex.x + Math.cos(mid) * (radius + 23), width / 2 + 8, canvasW - width / 2 - 8);
-    const centerY = clamp(vertex.y + Math.sin(mid) * (radius + 23), 20, canvasH - 20);
+    const fontSize = isCompact ? 11 : 13;
+    const pillH = isCompact ? 20 : 24;
+    const padX = isCompact ? 7 : 9;
+    ctx.font = `600 ${fontSize}px "JetBrains Mono", ui-monospace, monospace`;
+    const width = Math.ceil(ctx.measureText(label).width + padX * 2);
+
+    let centerX;
+    let centerY;
+    if (metric === 'trunk') {
+      // Offset trunk pill cleanly to the side away from the torso/shoulder line
+      const leanDir = first.x >= vertex.x ? 1 : -1;
+      const sideDir = (vertex.x - leanDir * (width / 2 + 28) > 10 && vertex.x - leanDir * (width / 2 + 28) < canvasW - 10)
+        ? -leanDir
+        : leanDir;
+      centerX = vertex.x + sideDir * (width / 2 + (isCompact ? 20 : 28));
+      centerY = (vertex.y + first.y) / 2;
+    } else {
+      const mid = a1 + diff / 2;
+      const dist = radius + width / 2 + (isCompact ? 10 : 14);
+      centerX = vertex.x + Math.cos(mid) * dist;
+      centerY = vertex.y + Math.sin(mid) * dist;
+    }
+
+    centerX = clamp(centerX, width / 2 + 8, canvasW - width / 2 - 8);
+    centerY = clamp(centerY, pillH / 2 + 8, canvasH - pillH / 2 - 8);
+
+    // Subtle leader line connecting arc to offset pill
+    ctx.beginPath();
+    ctx.moveTo(vertex.x, vertex.y);
+    ctx.lineTo(centerX, centerY);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const boxX = centerX - width / 2;
+    const boxY = centerY - pillH / 2;
+    const r = 6;
     ctx.fillStyle = CONFIG.COLORS.pillBg;
     ctx.strokeStyle = CONFIG.COLORS.pillBorder;
     ctx.lineWidth = 1.25;
-    const boxX = centerX - width / 2;
-    const boxY = centerY - 12;
     ctx.beginPath();
-    ctx.moveTo(boxX + 6, boxY);
-    ctx.lineTo(boxX + width - 6, boxY);
-    ctx.quadraticCurveTo(boxX + width, boxY, boxX + width, boxY + 6);
-    ctx.lineTo(boxX + width, boxY + 18);
-    ctx.quadraticCurveTo(boxX + width, boxY + 24, boxX + width - 6, boxY + 24);
-    ctx.lineTo(boxX + 6, boxY + 24);
-    ctx.quadraticCurveTo(boxX, boxY + 24, boxX, boxY + 18);
-    ctx.lineTo(boxX, boxY + 6);
-    ctx.quadraticCurveTo(boxX, boxY, boxX + 6, boxY);
+    ctx.moveTo(boxX + r, boxY);
+    ctx.lineTo(boxX + width - r, boxY);
+    ctx.quadraticCurveTo(boxX + width, boxY, boxX + width, boxY + r);
+    ctx.lineTo(boxX + width, boxY + pillH - r);
+    ctx.quadraticCurveTo(boxX + width, boxY + pillH, boxX + width - r, boxY + pillH);
+    ctx.lineTo(boxX + r, boxY + pillH);
+    ctx.quadraticCurveTo(boxX, boxY + pillH, boxX, boxY + pillH - r);
+    ctx.lineTo(boxX, boxY + r);
+    ctx.quadraticCurveTo(boxX, boxY, boxX + r, boxY);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
@@ -1804,7 +1842,8 @@ document.addEventListener('DOMContentLoaded', () => {
     while (diff < -Math.PI) diff += Math.PI * 2;
 
     const anticlockwise = diff < 0;
-    const arcRadius = clamp(Math.min(canvasW, canvasH) * 0.055, 22, 38);
+    const isCompact = canvasW < 480;
+    const arcRadius = clamp(Math.min(canvasW, canvasH) * 0.055, isCompact ? 18 : 22, isCompact ? 28 : 38);
 
     // Draw translucent wedge + golden arc
     ctx.save();
@@ -1821,17 +1860,18 @@ document.addEventListener('DOMContentLoaded', () => {
     ctx.lineWidth = 2.5;
     ctx.stroke();
 
-    // Place pill label beside knee along bisector (away from clutter, clamped in bounds)
+    // Place pill label cleanly beside knee along bisector (away from joint & segments)
     const midAngle = a1 + diff / 2;
     const labelText = `${angleDeg.toFixed(1)}°`;
+    const fontSize = isCompact ? 11 : 13;
+    const pillPadX = isCompact ? 7 : 9;
+    const pillH = isCompact ? 20 : 24;
 
-    ctx.font = '600 13px "JetBrains Mono", ui-monospace, monospace';
+    ctx.font = `600 ${fontSize}px "JetBrains Mono", ui-monospace, monospace`;
     const textMetrics = ctx.measureText(labelText);
-    const pillPadX = 9;
     const pillW = Math.ceil(textMetrics.width + pillPadX * 2);
-    const pillH = 24;
 
-    const labelDist = arcRadius + 24;
+    const labelDist = arcRadius + pillW / 2 + (isCompact ? 8 : 12);
     let centerX = kneePt.x + Math.cos(midAngle) * labelDist;
     let centerY = kneePt.y + Math.sin(midAngle) * labelDist;
 
