@@ -3411,6 +3411,19 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     const csvContent = rows.join('\n');
+    if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+      window.ReactNativeWebView.postMessage(
+        JSON.stringify({
+          type: 'EXPORT_FILE',
+          content: csvContent,
+          filename: CONFIG.CSV_FILENAME,
+          mimeType: 'text/csv',
+        })
+      );
+      setStatusBar(t('statusCsvExported'), 'valid', true);
+      return;
+    }
+
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const downloadUrl = URL.createObjectURL(blob);
 
@@ -3753,10 +3766,25 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function exportAllDataJson() {
-    const blob = new Blob([JSON.stringify({
+    const jsonContent = JSON.stringify({
       exportedAt: new Date().toISOString(),
       biomechanics: state.loggedDeliveries,
-    }, null, 2)], { type: 'application/json' });
+    }, null, 2);
+
+    if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+      window.ReactNativeWebView.postMessage(
+        JSON.stringify({
+          type: 'EXPORT_FILE',
+          content: jsonContent,
+          filename: 'paceiq_sri_lanka_biomechanics_data.json',
+          mimeType: 'application/json',
+        })
+      );
+      setStatusBar(t('jsonExported'), 'valid', true);
+      return;
+    }
+
+    const blob = new Blob([jsonContent], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
