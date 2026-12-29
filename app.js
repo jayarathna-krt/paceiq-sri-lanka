@@ -640,6 +640,8 @@ document.addEventListener('DOMContentLoaded', () => {
     isLoadingSample: false,
     activeObjectUrl: null,
     poseInstance: null,
+    poseWarmedUp: false,
+    poseInitPromise: null,
     isProcessingFrame: false,
     pendingPoseRequest: false,
     isAutoScanning: false,
@@ -1301,6 +1303,18 @@ document.addEventListener('DOMContentLoaded', () => {
 
       pose.onResults(handlePoseResults);
       state.poseInstance = pose;
+
+      // Pre-warm MediaPipe WASM & model files immediately in the background
+      // so first-time visitors do not stall when clicking Auto-Detect 4 Phases.
+      if (typeof pose.initialize === 'function') {
+        state.poseInitPromise = Promise.resolve(pose.initialize())
+          .then(() => {
+            state.poseWarmedUp = true;
+          })
+          .catch((initErr) => {
+            console.warn('[PaceIQ] MediaPipe background warm-up deferred:', initErr);
+          });
+      }
     } catch (err) {
       console.error('[PaceIQ] Failed to initialize MediaPipe Pose:', err);
       setStatusBar(t('statusPoseUnavailable'), 'error');
@@ -1323,15 +1337,23 @@ document.addEventListener('DOMContentLoaded', () => {
     state.isProcessingFrame = true;
     state.pendingPoseRequest = false;
 
+    let sendTimerId = null;
     try {
       const poseSource = getPoseInputSource();
-      await state.poseInstance.send({ image: poseSource });
+      const timeoutMs = state.poseWarmedUp ? 12000 : 25000;
+      await Promise.race([
+        state.poseInstance.send({ image: poseSource }),
+        new Promise((_, reject) => {
+          sendTimerId = setTimeout(() => reject(new Error('Pose frame processing timed out.')), timeoutMs);
+        }),
+      ]);
     } catch (err) {
       console.warn('[PaceIQ] Pose frame processing skipped:', err);
     } finally {
+      if (sendTimerId) clearTimeout(sendTimerId);
       state.isProcessingFrame = false;
 
-      if (state.pendingPoseRequest && state.hasLoadedVideo) {
+      if (state.pendingPoseRequest && state.hasLoadedVideo && !state.isAutoScanning) {
         state.pendingPoseRequest = false;
         requestAnimationFrame(() => {
           processCurrentFrame();
@@ -1345,6 +1367,7 @@ document.addEventListener('DOMContentLoaded', () => {
    * @param {object} results
    */
   function handlePoseResults(results) {
+    state.poseWarmedUp = true;
     const rawLandmarks = results && Array.isArray(results.poseLandmarks) ? results.poseLandmarks : null;
     const remapped = state.activeCrop ? remapLandmarksFromCrop(rawLandmarks, state.activeCrop) : rawLandmarks;
     const normalizedResults = results ? { ...results, poseLandmarks: remapped } : results;
@@ -2599,10 +2622,11 @@ document.addEventListener('DOMContentLoaded', () => {
         cleanup();
         resolve(results);
       };
+      const scanTimeoutMs = state.poseWarmedUp ? 10000 : 25000;
       timeoutId = setTimeout(() => {
         cleanup();
         reject(new Error('Timed out waiting for MediaPipe Pose results.'));
-      }, 10000);
+      }, scanTimeoutMs);
       state.autoScanWaiter = onResults;
       try {
         const poseSource = getPoseInputSource();
@@ -3016,6 +3040,14 @@ document.addEventListener('DOMContentLoaded', () => {
       return false;
     }
 
+    // If user clicked 'Tap Bowler in Video' and then jumped straight to Auto-Detect,
+    // cleanly exit selection mode so the UI never stays stuck waiting for a video tap.
+    if (state.tracker.selecting) {
+      state.tracker.selecting = false;
+      updateBowlerLockUI();
+    }
+
+    state.pendingPoseRequest = false;
     setAutoScanBusy(true);
     stopPlaybackLoop();
     dom.videoPlayer.pause();
@@ -3024,7 +3056,44 @@ document.addEventListener('DOMContentLoaded', () => {
     setStatusBar(t('scanPass1Progress').replace('{percent}', '0'), 'neutral');
     let scanSucceeded = false;
     try {
-      while (state.isProcessingFrame) await new Promise((resolve) => setTimeout(resolve, 10));
+      // Wait for first-load MediaPipe WASM/model warm-up if still initializing
+      if (state.poseInitPromise && !state.poseWarmedUp) {
+        const loadingLabel = state.lang === 'si'
+          ? 'AI Pose ආකෘතිය මුල්වරට සූදානම් වෙමින්…'
+          : 'Loading AI Pose model for first-time scan…';
+        if (dom.scanProgressText) dom.scanProgressText.textContent = loadingLabel;
+        setStatusBar(loadingLabel, 'neutral');
+        await Promise.race([
+          state.poseInitPromise,
+          new Promise((resolve) => setTimeout(resolve, 18000)),
+        ]);
+      }
+
+      // Bounded wait for any in-flight frame inference (prevents infinite hang on cold start)
+      const waitDeadline = Date.now() + (state.poseWarmedUp ? 4000 : 18000);
+      while (state.isProcessingFrame && Date.now() < waitDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      if (state.isProcessingFrame) {
+        state.isProcessingFrame = false;
+      }
+
+      // Ensure video frame buffer is decoded before sending to MediaPipe
+      if (dom.videoPlayer.readyState < 2) {
+        await new Promise((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            dom.videoPlayer.removeEventListener('loadeddata', done);
+            dom.videoPlayer.removeEventListener('canplay', done);
+            resolve();
+          };
+          dom.videoPlayer.addEventListener('loadeddata', done, { once: true });
+          dom.videoPlayer.addEventListener('canplay', done, { once: true });
+          setTimeout(done, 4000);
+        });
+      }
 
       // PASS 1: Coarse scan across clip (0% -> 60%) to locate the delivery stride
       const coarseStep = clamp(duration / 45, 0.10, 0.18);
@@ -3365,11 +3434,9 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    const reportWindow = window.open('', '_blank', 'width=960,height=780');
-    if (!reportWindow) {
-      setStatusBar(t('statusPopupBlocked'), 'error', true);
-      return;
-    }
+    const isNativeApp = Boolean(
+      window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function'
+    );
 
     const loggedOvers = [...new Set(state.loggedDeliveries.map((d) => d.over).filter((n) => Number.isFinite(n)))].sort((a, b) => a - b);
     const firstOver = loggedOvers.length >= 1 ? loggedOvers[0] : 1;
@@ -3584,6 +3651,33 @@ document.addEventListener('DOMContentLoaded', () => {
   </div>
 </body>
 </html>`;
+
+    if (isNativeApp) {
+      try {
+        window.ReactNativeWebView.postMessage(
+          JSON.stringify({
+            type: 'EXPORT_PDF',
+            html: htmlDoc,
+            filename: 'paceiq-biomechanics-report.pdf',
+          })
+        );
+        setStatusBar(
+          state.lang === 'si' ? 'PDF වාර්තාව සකසමින් පවතී…' : 'Generating PDF report…',
+          'valid',
+          true
+        );
+      } catch (err) {
+        console.warn('[PaceIQ] Native PDF bridge error:', err);
+        setStatusBar(t('statusPopupBlocked'), 'error', true);
+      }
+      return;
+    }
+
+    const reportWindow = window.open('', '_blank', 'width=960,height=780');
+    if (!reportWindow) {
+      setStatusBar(t('statusPopupBlocked'), 'error', true);
+      return;
+    }
 
     reportWindow.document.open();
     reportWindow.document.write(htmlDoc);
